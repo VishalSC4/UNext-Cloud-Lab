@@ -1,0 +1,175 @@
+"""
+Cloud Lab Platform - TTL Cleanup Lambda
+Triggered every 15 minutes by EventBridge.
+Terminates EC2 instances whose ExpireAt tag is in the past.
+Also cleans up IAM users and S3 buckets for expired learners.
+"""
+import boto3
+import json
+import logging
+import os
+from datetime import datetime, timezone
+
+log = logging.getLogger()
+log.setLevel(logging.INFO)
+
+PROJECT = os.environ.get("PROJECT_NAME", "${project_name}")
+REGION  = os.environ.get("LAB_REGION",   "${aws_region}")
+
+
+def lambda_handler(event, context):
+    now = datetime.now(timezone.utc)
+    log.info("=== TTL Cleanup start | %s | project=%s ===", now.isoformat(), PROJECT)
+
+    ec2 = boto3.client("ec2", region_name=REGION)
+    iam = boto3.client("iam")
+    s3  = boto3.client("s3", region_name=REGION)
+
+    results = {"terminated": [], "deleted": [], "errors": []}
+
+    try:
+        expired = find_expired(ec2, now)
+        log.info("Expired instances: %s", expired)
+
+        for iid in expired:
+            try:
+                tags = get_tags(ec2, iid)
+
+                if tags.get("Project") != PROJECT:
+                    log.warning("SKIP %s: Project tag mismatch (got %s)", iid, tags.get("Project"))
+                    continue
+                if tags.get("AutoDelete", "").lower() != "true":
+                    log.warning("SKIP %s: AutoDelete != true", iid)
+                    continue
+
+                learner_id = tags.get("LearnerId", "")
+                env        = tags.get("Environment", "dev")
+                log.info("Terminating %s (learner=%s)", iid, learner_id)
+
+                ec2.terminate_instances(InstanceIds=[iid])
+                results["terminated"].append(iid)
+
+                if learner_id:
+                    prefix = f"{PROJECT}-{env}-{learner_id}"
+                    try:
+                        delete_iam_user(iam, prefix, results)
+                    except Exception as e:
+                        results["errors"].append(f"IAM {prefix}: {e}")
+                    try:
+                        delete_s3_buckets(s3, prefix, PROJECT, results)
+                    except Exception as e:
+                        results["errors"].append(f"S3 {prefix}: {e}")
+
+            except Exception as e:
+                msg = f"Error on {iid}: {e}"
+                log.error(msg)
+                results["errors"].append(msg)
+
+    except Exception as e:
+        msg = f"Fatal error: {e}"
+        log.error(msg)
+        results["errors"].append(msg)
+
+    log.info("=== Cleanup done: %s ===", json.dumps(results))
+    return results
+
+
+def find_expired(ec2, now):
+    expired = []
+    pages = ec2.get_paginator("describe_instances").paginate(
+        Filters=[
+            {"Name": "tag:Project",    "Values": [PROJECT]},
+            {"Name": "tag:AutoDelete", "Values": ["true"]},
+            {"Name": "instance-state-name", "Values": ["running", "stopped"]},
+        ]
+    )
+    for page in pages:
+        for r in page["Reservations"]:
+            for inst in r["Instances"]:
+                iid  = inst["InstanceId"]
+                tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
+                raw  = tags.get("ExpireAt", "")
+                if not raw:
+                    continue
+                try:
+                    # Handle both "Z" suffix and "+00:00" offset
+                    ts = raw.replace("Z", "+00:00")
+                    exp = datetime.fromisoformat(ts)
+                    if exp <= now:
+                        log.info("EXPIRED: %s at %s", iid, raw)
+                        expired.append(iid)
+                    else:
+                        hours = (exp - now).total_seconds() / 3600
+                        log.info("OK: %s — %.1fh remaining", iid, hours)
+                except ValueError as e:
+                    log.error("Cannot parse ExpireAt='%s' for %s: %s", raw, iid, e)
+    return expired
+
+
+def get_tags(ec2, instance_id):
+    r = ec2.describe_instances(InstanceIds=[instance_id])
+    inst = r["Reservations"][0]["Instances"][0]
+    return {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
+
+
+def delete_iam_user(iam, prefix, results):
+    pager = iam.get_paginator("list_users")
+    for page in pager.paginate():
+        for u in page["Users"]:
+            uname = u["UserName"]
+            if not uname.startswith(prefix):
+                continue
+            log.info("Deleting IAM user: %s", uname)
+            try:
+                for g in iam.list_groups_for_user(UserName=uname)["Groups"]:
+                    iam.remove_user_from_group(GroupName=g["GroupName"], UserName=uname)
+                for k in iam.list_access_keys(UserName=uname)["AccessKeyMetadata"]:
+                    iam.delete_access_key(UserName=uname, AccessKeyId=k["AccessKeyId"])
+                for p in iam.list_attached_user_policies(UserName=uname)["AttachedPolicies"]:
+                    iam.detach_user_policy(UserName=uname, PolicyArn=p["PolicyArn"])
+                    try:
+                        iam.delete_policy(PolicyArn=p["PolicyArn"])
+                    except Exception:
+                        pass
+                for pn in iam.list_user_policies(UserName=uname)["PolicyNames"]:
+                    iam.delete_user_policy(UserName=uname, PolicyName=pn)
+                try:
+                    iam.delete_login_profile(UserName=uname)
+                except iam.exceptions.NoSuchEntityException:
+                    pass
+                iam.delete_user(UserName=uname)
+                results["deleted"].append(f"iam-user:{uname}")
+            except Exception as e:
+                log.error("Error deleting user %s: %s", uname, e)
+                raise
+
+
+def delete_s3_buckets(s3, prefix, project, results):
+    for b in s3.list_buckets().get("Buckets", []):
+        bname = b["Name"]
+        if not bname.startswith(prefix):
+            continue
+        try:
+            tag_resp = s3.get_bucket_tagging(Bucket=bname)
+            btags = {t["Key"]: t["Value"] for t in tag_resp.get("TagSet", [])}
+        except Exception:
+            continue
+        if btags.get("Project") != project:
+            continue
+        if btags.get("AutoDelete", "").lower() != "true":
+            continue
+        log.info("Emptying S3 bucket: %s", bname)
+        try:
+            pager = s3.get_paginator("list_objects_v2")
+            for page in pager.paginate(Bucket=bname):
+                objs = page.get("Contents", [])
+                if objs:
+                    s3.delete_objects(
+                        Bucket=bname,
+                        Delete={"Objects": [{"Key": o["Key"]} for o in objs]}
+                    )
+            s3.delete_bucket(Bucket=bname)
+            results["deleted"].append(f"s3:{bname}")
+        except Exception as e:
+            log.error("Error deleting bucket %s: %s", bname, e)
+            raise

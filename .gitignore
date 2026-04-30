@@ -1,0 +1,37 @@
+# Python virtual environment
+.venv/
+
+# Terraform state, lockfile, and local working dir
+infra/terraform/.terraform/
+infra/terraform/terraform.tfstate
+infra/terraform/terraform.tfstate.backup
+infra/terraform/terraform.tfvars
+infra/terraform/terraform.tfvars.*
+infra/terraform/.terraform.lock.hcl
+
+# Environment and credentials
+*.env
+*.pem
+*.key
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.$py.class
+
+# VS Code and editors
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Logs
+*.log
+
+# OS files
+Thumbs.db
+
+# Build artifacts
+dist/
+build/
+*.egg-info/

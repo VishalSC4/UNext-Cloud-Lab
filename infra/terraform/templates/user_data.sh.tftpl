@@ -1,0 +1,227 @@
+#!/bin/bash
+# ===========================================================================
+# Cloud Lab Platform — EC2 Bootstrap Script
+# Terraform renders this once; result is base64-encoded into user_data.
+#
+# Template variables (Terraform replaces these):
+#   learner_id | project_name | environment | enable_password_login
+#   student_password | expire_at | aws_region
+#   iam_access_key_id | iam_secret_key | s3_bucket_name
+# ===========================================================================
+set -euo pipefail
+exec > >(tee /var/log/cloud-lab-init.log | logger -t cloud-lab-init 2>/dev/null || tee /var/log/cloud-lab-init.log) 2>&1
+
+export DEBIAN_FRONTEND=noninteractive
+
+echo "======================================================"
+echo " Cloud Lab Bootstrap"
+echo " Learner : ${learner_id}"
+echo " Project : ${project_name}"
+echo " Expires : ${expire_at}"
+echo " Time    : $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+echo "======================================================"
+
+# ── System update ──────────────────────────────────────────────────────────────
+apt-get update -y
+apt-get upgrade -y \
+  -o Dpkg::Options::="--force-confdef" \
+  -o Dpkg::Options::="--force-confold"
+
+# ── Core packages ──────────────────────────────────────────────────────────────
+apt-get install -y \
+  curl wget git unzip jq \
+  python3 python3-pip python3-venv \
+  build-essential apt-transport-https \
+  ca-certificates gnupg lsb-release \
+  net-tools htop vim nano nginx
+
+# ── Docker ────────────────────────────────────────────────────────────────────
+install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+  | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+chmod a+r /etc/apt/keyrings/docker.gpg
+
+# Note: VERSION_CODENAME is a bash variable, not a Terraform variable
+CODENAME="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
+  https://download.docker.com/linux/ubuntu $CODENAME stable" \
+  | tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+apt-get update -y
+apt-get install -y docker-ce docker-ce-cli containerd.io \
+  docker-buildx-plugin docker-compose-plugin
+systemctl enable docker
+systemctl start docker
+
+# ── AWS CLI v2 ────────────────────────────────────────────────────────────────
+curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
+unzip -q /tmp/awscliv2.zip -d /tmp/awscli
+/tmp/awscli/aws/install --update
+rm -rf /tmp/awscliv2.zip /tmp/awscli
+
+# ── Student OS user ────────────────────────────────────────────────────────────
+id -u student &>/dev/null || useradd -m -s /bin/bash -G docker,sudo student
+echo "student ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/student
+chmod 440 /etc/sudoers.d/student
+
+# ── SSH password login ─────────────────────────────────────────────────────────
+%{ if enable_password_login }
+echo "student:${student_password}" | chpasswd
+sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+sed -i 's/^#*ChallengeResponseAuthentication.*/ChallengeResponseAuthentication yes/' /etc/ssh/sshd_config
+%{ else }
+sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
+%{ endif }
+systemctl restart ssh || systemctl restart sshd || true
+
+# ── AWS credentials for student user ──────────────────────────────────────────
+mkdir -p /home/student/.aws
+# Write credentials using printf to avoid heredoc variable expansion issues
+printf '[default]\naws_access_key_id = %s\naws_secret_access_key = %s\n' \
+  '${iam_access_key_id}' '${iam_secret_key}' \
+  > /home/student/.aws/credentials
+printf '[default]\nregion = %s\noutput = json\n' \
+  '${aws_region}' \
+  > /home/student/.aws/config
+chmod 600 /home/student/.aws/credentials
+chmod 644 /home/student/.aws/config
+chown -R student:student /home/student/.aws
+
+# ── Also configure ubuntu user ─────────────────────────────────────────────────
+mkdir -p /home/ubuntu/.aws
+cp /home/student/.aws/credentials /home/ubuntu/.aws/credentials
+cp /home/student/.aws/config      /home/ubuntu/.aws/config
+chmod 600 /home/ubuntu/.aws/credentials
+chmod 644 /home/ubuntu/.aws/config
+chown -R ubuntu:ubuntu /home/ubuntu/.aws
+
+# ── Lab directory ──────────────────────────────────────────────────────────────
+mkdir -p /home/student/lab
+chown -R student:student /home/student/lab
+
+# ── Sample Python web app (write without heredoc to avoid $ conflicts) ─────────
+python3 - << 'PYEOF'
+import os, textwrap
+
+app_content = textwrap.dedent('''
+#!/usr/bin/env python3
+"""Cloud Lab Sample Web App"""
+import os, json, socket, datetime, urllib.request
+from http.server import HTTPServer, BaseHTTPRequestHandler
+
+def imds_get(path):
+    """Fetch from EC2 Instance Metadata Service v2"""
+    try:
+        tok_req = urllib.request.Request(
+            "http://169.254.169.254/latest/api/token",
+            method="PUT",
+            headers={"X-aws-ec2-metadata-token-ttl-seconds": "60"}
+        )
+        with urllib.request.urlopen(tok_req, timeout=2) as r:
+            token = r.read().decode()
+        req = urllib.request.Request(
+            f"http://169.254.169.254/latest/meta-data/{path}",
+            headers={"X-aws-ec2-metadata-token": token}
+        )
+        with urllib.request.urlopen(req, timeout=2) as r:
+            return r.read().decode()
+    except Exception:
+        return ""
+
+LAB = {
+    "learner_id":  os.environ.get("LEARNER_ID", ""),
+    "project":     os.environ.get("PROJECT", "cloud-lab"),
+    "environment": os.environ.get("ENVIRONMENT", "dev"),
+    "s3_bucket":   os.environ.get("S3_BUCKET", ""),
+    "aws_region":  os.environ.get("AWS_REGION", "ap-south-1"),
+    "hostname":    socket.gethostname(),
+    "expire_at":   os.environ.get("EXPIRE_AT", ""),
+    "started_at":  datetime.datetime.utcnow().isoformat() + "Z",
+}
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *a): pass
+    def do_GET(self):
+        if self.path == "/health":
+            body = json.dumps({"status": "ok"}).encode()
+        elif self.path == "/info":
+            body = json.dumps(LAB, indent=2).encode()
+        else:
+            public_ip = imds_get("public-ipv4")
+            body = json.dumps({
+                "message": f"Welcome! You are {LAB.get('learner_id','unknown')}",
+                "lab": LAB,
+                "public_ip": public_ip,
+                "time": datetime.datetime.utcnow().isoformat() + "Z",
+                "endpoints": ["/", "/health", "/info"],
+            }, indent=2).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 8000))
+    print(f"Lab app running on port {port}", flush=True)
+    HTTPServer(("0.0.0.0", port), Handler).serve_forever()
+''').lstrip()
+
+with open('/home/student/lab/app.py', 'w') as f:
+    f.write(app_content)
+os.chmod('/home/student/lab/app.py', 0o755)
+PYEOF
+
+chown student:student /home/student/lab/app.py
+
+# ── Systemd service for lab app ────────────────────────────────────────────────
+# Write service file using printf to avoid heredoc dollar-sign issues
+printf '[Unit]\nDescription=Cloud Lab Web App\nAfter=network.target\n\n[Service]\nType=simple\nUser=student\nWorkingDirectory=/home/student/lab\nEnvironment="LEARNER_ID=%s"\nEnvironment="PROJECT=%s"\nEnvironment="ENVIRONMENT=%s"\nEnvironment="S3_BUCKET=%s"\nEnvironment="AWS_REGION=%s"\nEnvironment="EXPIRE_AT=%s"\nEnvironment="PORT=8000"\nExecStart=/usr/bin/python3 /home/student/lab/app.py\nRestart=always\nRestartSec=5\nStandardOutput=journal\nStandardError=journal\n\n[Install]\nWantedBy=multi-user.target\n' \
+  '${learner_id}' \
+  '${project_name}' \
+  '${environment}' \
+  '${s3_bucket_name}' \
+  '${aws_region}' \
+  '${expire_at}' \
+  > /etc/systemd/system/lab-webapp.service
+
+systemctl daemon-reload
+systemctl enable lab-webapp
+systemctl start lab-webapp
+
+# ── Nginx reverse proxy ────────────────────────────────────────────────────────
+cat > /etc/nginx/sites-available/lab << 'NGINX_CONF'
+server {
+    listen 80 default_server;
+    server_name _;
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+}
+NGINX_CONF
+
+rm -f /etc/nginx/sites-enabled/default
+ln -sf /etc/nginx/sites-available/lab /etc/nginx/sites-enabled/lab
+nginx -t && systemctl enable nginx && systemctl restart nginx
+
+# ── Lab info file ──────────────────────────────────────────────────────────────
+PUBLIC_IP="$(curl -sf http://169.254.169.254/latest/meta-data/public-ipv4 2>/dev/null || echo 'pending')"
+
+printf '╔══════════════════════════════════════════════════╗\n║         CLOUD LAB — YOUR ENVIRONMENT            ║\n╠══════════════════════════════════════════════════╣\n Learner ID : %s\n Project    : %s\n AWS Region : %s\n Expires    : %s\n Public IP  : %s\n Lab App    : http://%s:8000\n S3 Bucket  : %s\n\n Quick Start:\n   aws sts get-caller-identity\n   aws s3 ls s3://%s\n   curl http://%s:8000/info\n╚══════════════════════════════════════════════════╝\n' \
+  '${learner_id}' \
+  '${project_name}' \
+  '${aws_region}' \
+  '${expire_at}' \
+  "$PUBLIC_IP" "$PUBLIC_IP" \
+  '${s3_bucket_name}' \
+  '${s3_bucket_name}' \
+  "$PUBLIC_IP" \
+  > /home/student/LAB-INFO.txt
+chown student:student /home/student/LAB-INFO.txt
+
+echo "======================================================"
+echo " Bootstrap COMPLETE: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+echo "======================================================"
